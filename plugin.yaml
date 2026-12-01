@@ -1,0 +1,24 @@
+name: gramatr
+# Stamped with the release version when .github/workflows/release.yml mirrors
+# this directory to github.com/gramatr/hermes-plugin.
+version: 0.45.1
+description: >-
+  grāmatr lifecycle plugin for Hermes Agent (Nous Research) — session start,
+  per-turn routing context, turn closeout, session end and the git gate over
+  grāmatr's REST API, so a Hermes agent's sessions and turns work like a human
+  user's.
+provides_hooks:
+  - on_session_start
+  - on_session_end
+  - on_session_finalize
+  - on_session_reset
+  - pre_tool_call
+  - pre_llm_call
+  - post_llm_call
+  - pre_verify
+  - pre_gateway_dispatch
+requires_env: []
+capabilities: []
+# No update_url: Hermes reads it as a YAML update FEED, not a repo page.
+# Without it, `hermes plugins check` compares the installed commit against the
+# mirror's default branch with `git ls-remote`.
