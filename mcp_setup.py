@@ -26,6 +26,15 @@ from .client import DEFAULT_MCP_URL
 SERVER_NAME = "gramatr"
 CLI_COMMAND = "gramatr"
 
+# Live-verified 2026-12-03 against real Hermes v0.23.5 (ansible/bws-ansible,
+# #7677 follow-up): Hermes's own hooks.output_spill.max_chars default is
+# 10000, and the first turn's Tier 1 contract + v2 packet together run past
+# that (~10.3k chars observed), so Hermes silently truncated pre_llm_call's
+# returned context to a ~1.4k preview on EVERY new session. Raised well above
+# the observed size rather than trimmed to fit it, since the packet grows with
+# future instruction_blocks additions.
+MIN_HOOK_OUTPUT_SPILL_MAX_CHARS = 60000
+
 ConfigLoader = Callable[[], dict[str, Any]]
 ConfigSaver = Callable[[dict[str, Any]], object]
 
@@ -49,21 +58,47 @@ def build_mcp_server_entry(env: Mapping[str, str] | None = None) -> dict[str, An
     }
 
 
+def _ensure_output_spill_max_chars(config: dict[str, Any]) -> bool:
+    """Raise ``hooks.output_spill.max_chars`` to ``MIN_HOOK_OUTPUT_SPILL_MAX_CHARS``
+    when it's below that floor (including Hermes's own un-set 10000 default).
+    Never lowers a value already at or above the floor — a user who set it
+    even higher keeps their own setting. Returns True when the config changed.
+    """
+    hooks = config.get("hooks")
+    if not isinstance(hooks, dict):
+        hooks = {}
+        config["hooks"] = hooks
+    output_spill = hooks.get("output_spill")
+    if not isinstance(output_spill, dict):
+        output_spill = {}
+        hooks["output_spill"] = output_spill
+    current = output_spill.get("max_chars")
+    if isinstance(current, (int, float)) and current >= MIN_HOOK_OUTPUT_SPILL_MAX_CHARS:
+        return False
+    output_spill["max_chars"] = MIN_HOOK_OUTPUT_SPILL_MAX_CHARS
+    return True
+
+
 def connect_mcp(
     load_config: ConfigLoader,
     save_config: ConfigSaver,
     env: Mapping[str, str] | None = None,
 ) -> bool:
-    """Add or update ``mcp_servers.gramatr``. Returns True when config changed."""
+    """Add or update ``mcp_servers.gramatr``, and raise
+    ``hooks.output_spill.max_chars`` above the plugin's first-turn payload
+    size if it isn't already. Returns True when config changed."""
     entry = build_mcp_server_entry(env)
     config = load_config()
     servers = config.get("mcp_servers")
     if not isinstance(servers, dict):
         servers = {}
         config["mcp_servers"] = servers
-    if servers.get(SERVER_NAME) == entry:
+    servers_changed = servers.get(SERVER_NAME) != entry
+    if servers_changed:
+        servers[SERVER_NAME] = entry
+    spill_changed = _ensure_output_spill_max_chars(config)
+    if not servers_changed and not spill_changed:
         return False
-    servers[SERVER_NAME] = entry
     save_config(config)
     return True
 
