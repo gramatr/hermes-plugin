@@ -26,12 +26,15 @@ mirroring ``ups-route.ts``'s ``remoteUrl.replace(/\\/mcp$/, '')``.
 
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import logging
 import os
+import re
 import socket
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any, Final
 
 __all__ = [
@@ -39,6 +42,7 @@ __all__ = [
     "RouteClient",
     "RouteClientError",
     "post_json",
+    "resolve_pinned_project_id",
     "resolve_rest_base",
     "resolve_token",
 ]
@@ -46,6 +50,41 @@ __all__ = [
 logger = logging.getLogger("gramatr.hermes.client")
 
 DEFAULT_MCP_URL: Final[str] = "https://api.gramatr.com/mcp"
+
+# #7693 — found live during this plugin's own install test against a real
+# Hermes (gramatr/gramatr#7677 Unit 0, 2026-12-02): every request from this
+# client was refused with HTTP 403 "error code: 1010" by Cloudflare, because
+# Python's urllib sends no User-Agent header by default and Cloudflare's bot
+# rules refuse the request outright on that basis. The failure was nearly
+# silent — one "route_request unavailable" debug log, no exception surfaced
+# to the turn. The SAME request with an explicit User-Agent returned 200.
+# `_resolve_plugin_version` duplicates `__init__.py`'s `_resolve_plugin_version`
+# (package metadata for a pip install, else the `version` in `plugin.yaml`
+# beside this file for a git/directory install) rather than importing it:
+# `__init__.py` already imports FROM this module (`RouteClient`,
+# `RouteClientError`), so importing back would be circular.
+_MANIFEST_VERSION_RE = re.compile(r"^version:\s*['\"]?([^'\"\s]+)", re.MULTILINE)
+
+
+def _resolve_plugin_version() -> str | None:
+    try:
+        return importlib.metadata.version("gramatr-hermes-plugin")
+    except importlib.metadata.PackageNotFoundError:
+        pass
+    try:
+        manifest = (Path(__file__).parent / "plugin.yaml").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    match = _MANIFEST_VERSION_RE.search(manifest)
+    return match.group(1) if match else None
+
+
+def _build_user_agent() -> str:
+    version = _resolve_plugin_version()
+    return f"gramatr-hermes-plugin/{version}" if version else "gramatr-hermes-plugin"
+
+
+USER_AGENT: Final[str] = _build_user_agent()
 
 # Hot-path budget: the model is waiting on this call, so keep it short. A hung
 # server must never wedge a Hermes turn.
@@ -98,6 +137,25 @@ def resolve_token(env: dict[str, str] | None = None) -> str:
     return _sanitize_token(source.get("GRAMATR_API_KEY")) or _sanitize_token(
         source.get("GRAMATR_TOKEN")
     )
+
+
+def resolve_pinned_project_id(env: dict[str, str] | None = None) -> str:
+    """Resolve an operator-pinned project id from ``GRAMATR_PROJECT_ID``.
+
+    #7677 Unit 2 fast-follow: a headless agent-account session (a platform
+    value that is neither ``"cli"`` nor a known gateway surface) has a real,
+    assignable project but no ``cwd`` to derive one from — its process is a
+    server, not a user workspace. This lets an operator pin one explicitly,
+    the same way ``GRAMATR_URL``/``GRAMATR_TOKEN`` are already env-configured
+    here. Sent on every ``/session/start`` call when set, regardless of
+    platform; the server's existing token-wins rule
+    (``packages/mcp-server/src/routes/api-v1.ts``) still refuses to let it
+    override a project a `.session` token already binds. Returns ``""`` when
+    unset or set to a poisoned literal, same sanitization as
+    :func:`resolve_token`.
+    """
+    source = os.environ if env is None else env
+    return _sanitize_token(source.get("GRAMATR_PROJECT_ID"))
 
 
 def resolve_rest_base(env: dict[str, str] | None = None) -> str:
@@ -209,6 +267,7 @@ class RouteClient:
         body = json.dumps(payload).encode("utf-8")
         request = urllib.request.Request(self.url, data=body, method="POST")
         request.add_header("Content-Type", "application/json")
+        request.add_header("User-Agent", USER_AGENT)
         if self._token:
             # Token bytes are never logged (same discipline as ups-route.ts).
             request.add_header("Authorization", f"Bearer {self._token}")
@@ -266,6 +325,7 @@ def post_json(
     )
     request.add_header("Content-Type", "application/json")
     request.add_header("Authorization", f"Bearer {resolved_token}")
+    request.add_header("User-Agent", USER_AGENT)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             raw = response.read()

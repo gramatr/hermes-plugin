@@ -45,12 +45,17 @@ Every grāmatr call is a direct, host-side REST call — none is made by the mod
 | `pre_llm_call` | `POST /api/v1/route` with the grāmatr session; the rendered `gmtr.intelligence.contract.v2` packet is returned as `{"context": ...}`. A session's first turn also carries the Tier 1 contract and the previous handoff. |
 | `post_llm_call` | Turn closeout, off the hook thread: `turns/{turn_id}/response`, `turn-feedback`, `classification/feedback/auto`, `reflection/auto`, `auto-save-handoff`. |
 | `on_session_finalize` | Final `auto-save-handoff`, then `POST /api/v1/session/end`. |
-| `pre_tool_call` | The grāmatr git gate on the `terminal` tool (`git_gate.py`, a port of the Claude Code `PreToolUse` git-gate): blocks `git reset --hard`, pushes that update `main`/`master`, and `git tag` in a Node project without a fresh build. No network call. |
+| `pre_auxiliary_call` | No call. On `aux_task == "compression"` it records the session and Hermes turn the compression runs in. Hermes compression gives the session a new id, possibly mid-turn; a hook that then arrives for the new id in that same turn takes over the old id's grāmatr session (same `gramatr_session_id`, no second `session/start`, no repeated Tier 1), so the turn's closeout and the conversation's later turns stay in one grāmatr session. Manual `/compress` runs outside a turn (no session id in the payload) and is not covered. |
+| `on_session_delete` | The same session end, off the hook thread, when Hermes removes a session for good: `reason` `delete` or `archive` ends every id named (including sessions this process never saw, e.g. after a restart); `prune` and `empty_sweep` end only sessions this process is tracking. `profile_repair` (the session moved to another profile and lives on) and unknown reasons end nothing. This is the only end signal the API server gives: `DELETE /api/sessions/{id}` never fires `on_session_finalize` (#7697). Hermes added this hook after `8f81791`; an older Hermes only logs a warning that it is unknown. |
+| `pre_tool_call` | Five local-only checks, each fault-isolated: the grāmatr git gate on the `terminal` tool (`git_gate.py`, a port of the Claude Code `PreToolUse` git-gate — blocks `git reset --hard`, pushes that update `main`/`master`, and `git tag` in a Node project without a fresh build); the Quality Gate on `kanban_create` (`kanban_quality_gate.py`, a port of `task-quality-gate`, never `todo_list`); a required-field presence check on grāmatr's own `mcp__gramatr__*` tools (`mcp_input_validator.py`, Step 1 of the Claude Code `input-validator` hook); on `delegate_task`, a `modify` forwarding the calling turn's cached routed context (Quality Gate criteria included) to the delegated child; and the cross-project write guard on `write_file`/`patch` (`project_write_guard.py`, a port of `project-write-guard` — escalates a target outside the session's own project to Hermes's human-approval gate). No network call from any of the five. |
+| `post_tool_call` | After a successful `git commit` on the `terminal` tool, a mid-turn `auto-save-handoff` with `reason: git-commit` (`git_commit_checkpoint.py`, a port of the Claude Code `PostToolUse` `git-commit-handoff` hook), off the hook thread. Every other tool call is ignored. |
 
-`on_session_end`, `on_session_reset`, `pre_verify` and `pre_gateway_dispatch`
-are registered log-only. Hermes fires `on_session_finalize` for the old session
-before `on_session_reset`, and `on_session_start` on the new session's first
-turn, so a `/new` needs no extra grāmatr call.
+Only the hooks in this table are registered; a hook with no grāmatr job is not
+registered at all. `on_session_end` fires every turn, so it is not the session
+boundary. `on_session_reset` needs no call: Hermes fires `on_session_finalize`
+for the old session before it, and `on_session_start` on the new session's
+first turn. `pre_verify` and `pre_gateway_dispatch` have no grāmatr job, and
+`pre_gateway_dispatch` gets the live gateway objects with no timeout bound.
 
 Hook names and kwargs are the ones Hermes passes at the commit Raven pins
 (NousResearch/hermes-agent `8f81791`). Hermes fires `on_session_end` at the end

@@ -238,26 +238,69 @@ def _is_read_only_tag(command: str) -> bool:
     return only_read_only and any(_TAG_READ_ONLY_FLAG.match(a) for a in args)
 
 
-def check_git_command(command: str, cwd: str | None = None) -> GateDecision:
-    trimmed = command.strip()
-    if not (trimmed.startswith("git ") or trimmed.startswith("git\t")):
-        return _ALLOW
+# #7692 — the entry check used to be `trimmed.startswith("git ")` against the
+# WHOLE command string, and each gate's regex assumed the subcommand
+# immediately follows `git`. Two live bypasses found during this plugin's own
+# install test against a real Hermes (gramatr/gramatr#7677 Unit 0,
+# 2026-12-02): a command chain (`cd dir && git reset --hard`) never even
+# starts with `git`, and a git global option before the subcommand
+# (`git -C dir reset --hard`) breaks the `^git\s+reset\s+--hard` prefix
+# match. Fixed by scanning every command-separated segment for a git
+# invocation and normalizing past any leading global options before the
+# three gates run — mirrors the fix in the TS source this file is a port of.
 
-    if re.match(r"^git\s+reset\s+--hard", trimmed):
+_COMMAND_SEPARATOR_RE = re.compile(r"&&|\|\||;|\||\$\(|`|\n")
+
+# Git global options that take their value as a SEPARATE token (`-C <dir>`, not `-C<dir>`).
+_GIT_GLOBAL_FLAGS_WITH_SEPARATE_ARG = frozenset(
+    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--exec-path"}
+)
+
+
+def _split_into_command_segments(command: str) -> list[str]:
+    """Split a shell command into candidate segments, any of which may itself be a git invocation."""
+    return [s.strip() for s in _COMMAND_SEPARATOR_RE.split(command) if s.strip()]
+
+
+def _normalize_git_invocation(segment_raw: str) -> str | None:
+    """If `segment_raw` is a git invocation, re-point it past any leading global
+    options so the existing subcommand regexes (which assume the subcommand
+    immediately follows `git`) still match. None for a non-git segment or a
+    bare `git` with no subcommand."""
+    segment = segment_raw
+    while segment and segment[0] in " \t({":
+        segment = segment[1:]
+    segment = segment.strip()
+    if not re.match(r"^git(\s|$)", segment):
+        return None
+
+    tokens = segment.split()
+    i = 1  # skip "git" itself
+    while i < len(tokens) and tokens[i].startswith("-") and tokens[i] != "-":
+        i += 2 if tokens[i] in _GIT_GLOBAL_FLAGS_WITH_SEPARATE_ARG else 1
+    remaining_args = tokens[i:]
+    if not remaining_args:
+        return None
+    return "git " + " ".join(remaining_args)
+
+
+def _run_git_gates_on_invocation(normalized: str, full_command_for_message: str, cwd: str | None) -> GateDecision:
+    """The three gates, run against one already-normalized git invocation."""
+    if re.match(r"^git\s+reset\s+--hard", normalized):
         return GateDecision(
             False,
             "Destructive git command blocked by the grāmatr git gate. Ask the user to confirm "
-            f"they want this operation; if they do, they can run it themselves: {trimmed}",
+            f"they want this operation; if they do, they can run it themselves: {full_command_for_message}",
         )
 
-    if re.match(r"^git\s+push\b", trimmed) and _pushes_to_protected(trimmed):
+    if re.match(r"^git\s+push\b", normalized) and _pushes_to_protected(normalized):
         return GateDecision(
             False,
             "Use a PR to push to main. Direct pushes to main/master are not allowed. If this is "
-            f"confirmed deliberate, the user can run it themselves: {trimmed}",
+            f"confirmed deliberate, the user can run it themselves: {full_command_for_message}",
         )
 
-    if re.match(r"^git\s+tag\b", trimmed) and not _is_read_only_tag(trimmed):
+    if re.match(r"^git\s+tag\b", normalized) and not _is_read_only_tag(normalized):
         work_dir = Path(cwd or os.getcwd())
         if (work_dir / "Cargo.toml").exists() or not (work_dir / "package.json").exists():
             return _ALLOW
@@ -269,6 +312,20 @@ def check_git_command(command: str, cwd: str | None = None) -> GateDecision:
         if not pkg.get("version"):
             return GateDecision(False, "Cannot read version from package.json. Run pnpm build before tagging.")
         return verify_build_before_tag(work_dir)
+
+    return _ALLOW
+
+
+def check_git_command(command: str, cwd: str | None = None) -> GateDecision:
+    trimmed = command.strip()
+
+    for segment in _split_into_command_segments(trimmed):
+        normalized = _normalize_git_invocation(segment)
+        if normalized is None:
+            continue
+        decision = _run_git_gates_on_invocation(normalized, trimmed, cwd)
+        if not decision.allow:
+            return decision
 
     return _ALLOW
 
@@ -285,3 +342,19 @@ def pre_tool_call_decision(tool_name: object, args: object) -> dict[str, str] | 
     if decision.allow:
         return None
     return {"action": "block", "message": decision.reason}
+
+
+_GIT_COMMIT = re.compile(r"^git\s+commit(?:\s|$)")
+
+
+def is_git_commit_command(command: str) -> bool:
+    """Whether ``command`` is a ``git commit`` invocation (Unit 4, #7677).
+
+    Shares ``check_git_command``'s own ``git ``/``git\\t`` prefix check rather
+    than a separate parser, so a non-git command is rejected the same way in
+    both places.
+    """
+    trimmed = command.strip()
+    if not (trimmed.startswith("git ") or trimmed.startswith("git\t")):
+        return False
+    return bool(_GIT_COMMIT.match(trimmed))

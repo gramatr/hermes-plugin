@@ -15,8 +15,28 @@ calls (see :mod:`gramatr_plugin.lifecycle`, the Python counterpart of
 * ``post_llm_call`` — the turn closeout (response, turn feedback,
   classification and reflection signals, handoff save), off the hook thread.
 * ``on_session_finalize`` — final handoff save and ``POST /api/v1/session/end``.
-* ``pre_tool_call`` — the grāmatr git gate (:mod:`gramatr_plugin.git_gate`, the
-  port of the Claude Code ``PreToolUse`` git-gate hook) on the ``terminal`` tool.
+* ``on_session_delete`` — the same session end for sessions Hermes deletes or
+  archives (the only end signal the API server gives, #7697).
+* ``pre_tool_call`` — five independent checks on one hook, each failing open
+  on its own: the grāmatr git gate (:mod:`gramatr_plugin.git_gate`, the port
+  of the Claude Code ``PreToolUse`` git-gate hook) on the ``terminal`` tool;
+  Quality Gate enforcement (:mod:`gramatr_plugin.kanban_quality_gate`, the
+  port of ``task-quality-gate``) on ``kanban_create`` only — never
+  ``todo_list``, which has no metadata field to carry criteria; a
+  required-field presence check on any of grāmatr's own ``mcp__gramatr__*``
+  tools (:mod:`gramatr_plugin.mcp_input_validator`, Step 1 of the Claude
+  Code ``input-validator`` hook — #7677 Unit 6); on ``delegate_task``
+  (#7677 Unit 3), a ``modify`` forwarding the calling turn's cached routed
+  context (Quality Gate criteria included) to the delegated child — pure
+  local state, no network call either way; and the cross-project write
+  guard (:mod:`gramatr_plugin.project_write_guard`, the port of
+  ``project-write-guard`` — #7677 Unit 7) on ``write_file``/``patch``.
+* ``post_tool_call`` — the mid-turn ``git-commit`` handoff checkpoint
+  (:mod:`gramatr_plugin.git_commit_checkpoint`, the port of the Claude Code
+  ``PostToolUse`` ``git-commit-handoff`` hook) on a successful ``git commit``,
+  off the hook thread.
+* ``pre_auxiliary_call`` — observes compression so the grāmatr session follows
+  Hermes's session id across a compression rotation (no I/O, never blocks).
 
 The plugin also registers ``hermes gramatr connect-mcp``
 (:mod:`gramatr_plugin.mcp_setup`), which wires grāmatr's MCP server into the
@@ -27,7 +47,8 @@ Context is delivered only by RETURNING it from ``pre_llm_call``. Hermes's
 ``allow_gateway_injection`` plus a session key outside the CLI), so it is not a
 context-injection mechanism and is never used here.
 
-The remaining registered hooks are log-only. Every handler fails open.
+Only hooks with a real handler are registered (least privilege): no log-only
+registrations. Every handler fails open.
 """
 
 from __future__ import annotations
@@ -48,8 +69,10 @@ from .generated.instruction_blocks import (
     QUALITY_GATE_REQUIREMENT,
     REQUIRED_FIELDS,
 )
-from .git_gate import pre_tool_call_decision
+from .git_gate import pre_tool_call_decision as git_gate_decision
+from .kanban_quality_gate import pre_tool_call_decision as kanban_quality_gate_decision
 from .lifecycle import HermesLifecycle
+from .mcp_input_validator import mcp_input_validation_decision
 from .mcp_setup import register_cli
 
 __all__ = ["HERMES_TIER1_CONTRACT", "LIFECYCLE_HOOKS", "MCP_CLIENT_HEADER", "register"]
@@ -99,17 +122,19 @@ def _compose_tier1_contract() -> str:
 HERMES_TIER1_CONTRACT: str = _compose_tier1_contract()
 
 # The Hermes hooks grāmatr registers (all members of
-# ``hermes_cli.plugins.VALID_HOOKS``).
+# ``hermes_cli.plugins.VALID_HOOKS``), each with a real handler. on_session_end
+# (fires every turn), on_session_reset (finalize already fired for the old
+# session), pre_verify and pre_gateway_dispatch (privileged: unbounded timeout,
+# live gateway/session_store objects) have no grāmatr job and are NOT registered.
 LIFECYCLE_HOOKS: tuple[str, ...] = (
     "on_session_start",
-    "on_session_end",
     "on_session_finalize",
-    "on_session_reset",
+    "on_session_delete",
     "pre_tool_call",
+    "post_tool_call",
     "pre_llm_call",
     "post_llm_call",
-    "pre_verify",
-    "pre_gateway_dispatch",
+    "pre_auxiliary_call",
 )
 
 
@@ -135,16 +160,6 @@ def _resolve_plugin_version() -> str | None:
         return None
     match = _MANIFEST_VERSION.search(manifest)
     return match.group(1) if match else None
-
-
-def _make_noop_handler(hook_name: str) -> HookHandler:
-    """Build a log-only handler for ``hook_name`` with no side effects."""
-
-    def _handler(*args: object, **kwargs: object) -> None:
-        logger.debug("hermes hook fired", extra={"hook": hook_name})
-
-    _handler.__name__ = f"gramatr_{hook_name}"
-    return _handler
 
 
 # Field names the Hermes ``pre_llm_call`` payload may carry the user's prompt
@@ -175,6 +190,11 @@ def _session_id(kwargs: dict[str, Any]) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _turn_id(kwargs: dict[str, Any]) -> str | None:
+    value = kwargs.get("turn_id")
+    return value if isinstance(value, str) and value else None
+
+
 def _log_route_degraded_once(detail: str) -> None:
     global _route_degraded_logged
     if not _route_degraded_logged:
@@ -191,13 +211,24 @@ def _log_route_degraded_once(detail: str) -> None:
         )
 
 
+def _platform(kwargs: dict[str, Any]) -> str | None:
+    value = kwargs.get("platform")
+    return value if isinstance(value, str) and value else None
+
+
+def _parent_session_id(kwargs: dict[str, Any]) -> str | None:
+    value = kwargs.get("parent_session_id")
+    return value if isinstance(value, str) and value else None
+
+
 def _make_session_start_handler(lifecycle: HermesLifecycle) -> HookHandler:
     def _handler(*args: object, **kwargs: Any) -> None:
         session_id = _session_id(kwargs)
         if not session_id:
             return
+        platform = kwargs.get("platform")
         try:
-            lifecycle.on_session_start(session_id)
+            lifecycle.on_session_start(session_id, platform if isinstance(platform, str) else None)
         except Exception:  # noqa: BLE001 — never block a new session
             logger.exception("gramatr session start failed", extra={"hook": "on_session_start"})
 
@@ -215,7 +246,13 @@ def _make_pre_llm_call_handler(lifecycle: HermesLifecycle) -> HookHandler:
         if not prompt:
             return {}
         try:
-            return lifecycle.pre_llm_call(_session_id(kwargs), prompt)
+            return lifecycle.pre_llm_call(
+                _session_id(kwargs),
+                prompt,
+                _turn_id(kwargs),
+                platform=_platform(kwargs),
+                parent_session_id=_parent_session_id(kwargs),
+            )
         except RouteClientError as exc:
             _log_route_degraded_once(str(exc))
             return {}
@@ -234,7 +271,9 @@ def _make_post_llm_call_handler(lifecycle: HermesLifecycle) -> HookHandler:
             return
         response = kwargs.get("assistant_response")
         try:
-            lifecycle.post_llm_call(session_id, response if isinstance(response, str) else "")
+            lifecycle.post_llm_call(
+                session_id, response if isinstance(response, str) else "", _turn_id(kwargs)
+            )
         except Exception:  # noqa: BLE001 — never delay or fail the reply
             logger.exception("gramatr turn closeout failed", extra={"hook": "post_llm_call"})
 
@@ -256,18 +295,122 @@ def _make_session_finalize_handler(lifecycle: HermesLifecycle) -> HookHandler:
     return _handler
 
 
-def _make_pre_tool_call_handler() -> HookHandler:
-    """Returns ``{"action": "block", "message"}`` to veto a gated git command,
-    ``None`` otherwise. Never raises — a gate bug must not block every tool."""
+def _make_pre_auxiliary_call_handler(lifecycle: HermesLifecycle) -> HookHandler:
+    """Observer-only: returns ``None`` always and never raises, so it can never
+    block or alter the auxiliary call it observes."""
 
-    def _handler(*args: object, **kwargs: Any) -> dict[str, str] | None:
+    def _handler(*args: object, **kwargs: Any) -> None:
         try:
-            return pre_tool_call_decision(kwargs.get("tool_name"), kwargs.get("args"))
+            lifecycle.on_auxiliary_call(
+                kwargs.get("aux_task"), kwargs.get("session_id"), kwargs.get("turn_id")
+            )
+        except Exception:  # noqa: BLE001 — fail open
+            logger.exception("gramatr compression observer failed", extra={"hook": "pre_auxiliary_call"})
+
+    _handler.__name__ = "gramatr_pre_auxiliary_call"
+    return _handler
+
+
+def _make_session_delete_handler(lifecycle: HermesLifecycle) -> HookHandler:
+    def _handler(*args: object, **kwargs: Any) -> None:
+        session_id = _session_id(kwargs)
+        if not session_id:
+            return
+        try:
+            lifecycle.on_session_delete(session_id, kwargs.get("reason"), kwargs.get("deleted_ids"))
+        except Exception:  # noqa: BLE001 — never block Hermes's own delete
+            logger.exception("gramatr session end on delete failed", extra={"hook": "on_session_delete"})
+
+    _handler.__name__ = "gramatr_on_session_delete"
+    return _handler
+
+
+_DELEGATE_TASK_TOOL_NAME = "delegate_task"
+
+
+def _make_pre_tool_call_handler(lifecycle: HermesLifecycle) -> HookHandler:
+    """Five independent checks on one hook, each failing open on its own:
+    the git gate's ``{"action": "block", "message"}`` on the ``terminal``
+    tool; Quality Gate enforcement's block on an under-specified
+    ``kanban_create``; a required-field presence block on a grāmatr MCP
+    tool (``mcp__gramatr__*``); on ``delegate_task`` (#7677 Unit 3), a
+    ``{"action": "modify", "args": {...}}`` forwarding the calling turn's
+    cached routed context (Quality Gate criteria included) to the delegated
+    child; and the cross-project write guard's ``{"action": "approve",
+    ...}`` on a ``write_file``/``patch`` whose target belongs to a
+    different grāmatr project than this session's own (#7677 Unit 7).
+    ``None`` for every other tool / when nothing fires. Never raises — a
+    gate bug must not block every tool (this hook fails closed on a
+    raise/timeout in Hermes, `plugins_dispatch.py:
+    _HOOK_TIMEOUT_FAIL_CLOSED_HOOKS`; each sub-gate already no-ops on any
+    tool it doesn't recognise, by name, and fails open independently so one
+    sub-gate's bug can't suppress the next one's check)."""
+
+    def _handler(*args: object, **kwargs: Any) -> dict[str, Any] | None:
+        tool_name = kwargs.get("tool_name")
+        tool_args = kwargs.get("args")
+
+        if tool_name == _DELEGATE_TASK_TOOL_NAME:
+            try:
+                session_id = _session_id(kwargs) or kwargs.get("task_id")
+                return lifecycle.delegate_task_modify(
+                    session_id if isinstance(session_id, str) and session_id else None,
+                    tool_args,
+                )
+            except Exception:  # noqa: BLE001 — fail open
+                logger.exception("gramatr delegate_task QG forwarding failed", extra={"hook": "pre_tool_call"})
+                return None
+
+        try:
+            decision = git_gate_decision(tool_name, tool_args)
+            if decision is not None:
+                return decision
         except Exception:  # noqa: BLE001 — fail open
             logger.exception("gramatr git gate failed", extra={"hook": "pre_tool_call"})
+        try:
+            decision = kanban_quality_gate_decision(tool_name, tool_args)
+            if decision is not None:
+                return decision
+        except Exception:  # noqa: BLE001 — fail open
+            logger.exception("gramatr kanban quality gate failed", extra={"hook": "pre_tool_call"})
+        try:
+            decision = mcp_input_validation_decision(tool_name, tool_args)
+            if decision is not None:
+                return decision
+        except Exception:  # noqa: BLE001 — fail open
+            logger.exception("gramatr mcp input validator failed", extra={"hook": "pre_tool_call"})
+        try:
+            return lifecycle.project_write_decision(_session_id(kwargs), tool_name, tool_args)
+        except Exception:  # noqa: BLE001 — fail open
+            logger.exception("gramatr project-write-guard failed", extra={"hook": "pre_tool_call"})
             return None
 
     _handler.__name__ = "gramatr_pre_tool_call"
+    return _handler
+
+
+def _make_post_tool_call_handler(lifecycle: HermesLifecycle) -> HookHandler:
+    """Checkpoints a mid-turn successful ``git commit``; ignored/no-op on
+    every other tool call. Never raises — an observer hook must never delay
+    or disrupt the tool loop (return value is ignored by Hermes either way)."""
+
+    def _handler(*args: object, **kwargs: Any) -> None:
+        # Hermes documents both `session_id` and `task_id` on post_tool_call;
+        # `task_id` is the only one some hook-signature examples show, so it
+        # is the defensive fallback.
+        session_id = _session_id(kwargs) or kwargs.get("task_id")
+        try:
+            lifecycle.post_tool_call(
+                session_id if isinstance(session_id, str) and session_id else None,
+                kwargs.get("tool_name"),
+                kwargs.get("args"),
+                kwargs.get("result"),
+                _turn_id(kwargs),
+            )
+        except Exception:  # noqa: BLE001 — fail open
+            logger.exception("gramatr git-commit checkpoint failed", extra={"hook": "post_tool_call"})
+
+    _handler.__name__ = "gramatr_post_tool_call"
     return _handler
 
 
@@ -283,10 +426,20 @@ def register(ctx: PluginContext) -> None:
         "pre_llm_call": _make_pre_llm_call_handler(lifecycle),
         "post_llm_call": _make_post_llm_call_handler(lifecycle),
         "on_session_finalize": _make_session_finalize_handler(lifecycle),
-        "pre_tool_call": _make_pre_tool_call_handler(),
+        "on_session_delete": _make_session_delete_handler(lifecycle),
+        "pre_tool_call": _make_pre_tool_call_handler(lifecycle),
+        "post_tool_call": _make_post_tool_call_handler(lifecycle),
+        "pre_auxiliary_call": _make_pre_auxiliary_call_handler(lifecycle),
     }
     for hook_name in LIFECYCLE_HOOKS:
-        ctx.register_hook(hook_name, live.get(hook_name) or _make_noop_handler(hook_name))
+        # Hermes logs a warning for a hook name its version does not know and
+        # stores it anyway (on_session_delete is not in VALID_HOOKS at 8f81791),
+        # so this does not raise today; one refused hook must still never stop
+        # the rest of the plugin loading.
+        try:
+            ctx.register_hook(hook_name, live[hook_name])
+        except Exception:  # noqa: BLE001 — load every other hook
+            logger.exception("gramatr hook registration failed", extra={"hook": hook_name})
     register_cli(ctx)
 
     logger.info("gramatr hermes plugin registered", extra={"hooks": len(LIFECYCLE_HOOKS)})
