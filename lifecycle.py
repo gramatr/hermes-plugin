@@ -550,6 +550,51 @@ class HermesLifecycle:
             combined = prefix + forwarded[:budget]
         return {"action": "modify", "args": {"context": combined}}
 
+    def save_client_session_id_modify(self, session_id: str | None, args: object) -> dict[str, Any] | None:
+        """``pre_tool_call`` ``modify`` for ``mcp__gramatr__save`` (#7733):
+        injects this session's own ``client_session_id`` and
+        ``gramatr_session_id`` (as the tool's ``session_id`` argument) when
+        the model omitted them.
+
+        Same root cause and same fix shape as the one already shipped for
+        the Claude Code plugin's stdio proxy (#7737): a model calling
+        ``save`` directly over MCP has no way to know its own
+        ``client_session_id``, so the saved handoff could never become a
+        recovery candidate at the next session's start
+        (``findRecoverableClientSession`` hard-requires a non-empty value).
+        This is pure local-state read, no network call (Principle 2, same
+        as ``delegate_task_modify`` above).
+
+        Deliberately ``save`` ONLY — never ``restore``. #7737's own history
+        (three independent reviews on the Claude Code side) found that
+        injecting into ``restore`` too moves it into the server's
+        mandatory-pair enforcement, and that enforced lookup does NOT fall
+        back to project-latest for a handoff saved without a
+        ``client_session_id`` — which is every handoff saved before this
+        fix, by definition. Doing the same here would make those
+        permanently unrecoverable via `restore`, a worse regression than
+        the one being fixed. Do not extend this to ``restore`` without
+        redesigning that fallback server-side first (tracked at #7734).
+
+        Returns ``None`` (a no-op ``modify``) when there's no session, no
+        tracked state, or ``args`` isn't a dict — a missing/malformed call
+        is observed, never guessed at. Never overrides a value the model
+        already supplied.
+        """
+        if not session_id or not isinstance(args, dict):
+            return None
+        state = self._get(session_id)
+        if state is None:
+            return None
+        modified: dict[str, Any] = {}
+        if _non_empty_str(args.get("client_session_id")) is None and state.client_session_id:
+            modified["client_session_id"] = state.client_session_id
+        if _non_empty_str(args.get("session_id")) is None and state.gramatr_session_id:
+            modified["session_id"] = state.gramatr_session_id
+        if not modified:
+            return None
+        return {"action": "modify", "args": modified}
+
     def post_llm_call(self, session_id: str, response: str, hermes_turn_id: str | None = None) -> None:
         """Fire the five closeout calls for the turn that just finished."""
         state = self._resolve(session_id, hermes_turn_id)

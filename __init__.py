@@ -17,7 +17,7 @@ calls (see :mod:`gramatr_plugin.lifecycle`, the Python counterpart of
 * ``on_session_finalize`` — final handoff save and ``POST /api/v1/session/end``.
 * ``on_session_delete`` — the same session end for sessions Hermes deletes or
   archives (the only end signal the API server gives, #7697).
-* ``pre_tool_call`` — five independent checks on one hook, each failing open
+* ``pre_tool_call`` — six independent checks on one hook, each failing open
   on its own: the grāmatr git gate (:mod:`gramatr_plugin.git_gate`, the port
   of the Claude Code ``PreToolUse`` git-gate hook) on the ``terminal`` tool;
   Quality Gate enforcement (:mod:`gramatr_plugin.kanban_quality_gate`, the
@@ -28,8 +28,12 @@ calls (see :mod:`gramatr_plugin.lifecycle`, the Python counterpart of
   Code ``input-validator`` hook — #7677 Unit 6); on ``delegate_task``
   (#7677 Unit 3), a ``modify`` forwarding the calling turn's cached routed
   context (Quality Gate criteria included) to the delegated child — pure
-  local state, no network call either way; and the cross-project write
-  guard (:mod:`gramatr_plugin.project_write_guard`, the port of
+  local state, no network call either way; on ``mcp__gramatr__save``
+  (#7733), a ``modify`` injecting this session's own ``client_session_id``
+  and ``gramatr_session_id`` when the model omitted them — the same fix,
+  same reasoning, same ``save``-only scope as the Claude Code plugin's
+  stdio-proxy fix (#7737); and the cross-project write guard
+  (:mod:`gramatr_plugin.project_write_guard`, the port of
   ``project-write-guard`` — #7677 Unit 7) on ``write_file``/``patch``.
 * ``post_tool_call`` — the mid-turn ``git-commit`` handoff checkpoint
   (:mod:`gramatr_plugin.git_commit_checkpoint`, the port of the Claude Code
@@ -326,20 +330,27 @@ def _make_session_delete_handler(lifecycle: HermesLifecycle) -> HookHandler:
 
 
 _DELEGATE_TASK_TOOL_NAME = "delegate_task"
+# #7733 — confirmed live (mcp_input_validator.py's own docstring): Hermes
+# registers grāmatr's MCP server as `mcp__gramatr__<tool>`, a plain
+# `mcp__<server>__<tool>` namespacing with no plugin-specific second form.
+_SAVE_TOOL_NAME = "mcp__gramatr__save"
 
 
 def _make_pre_tool_call_handler(lifecycle: HermesLifecycle) -> HookHandler:
-    """Five independent checks on one hook, each failing open on its own:
+    """Six independent checks on one hook, each failing open on its own:
     the git gate's ``{"action": "block", "message"}`` on the ``terminal``
     tool; Quality Gate enforcement's block on an under-specified
     ``kanban_create``; a required-field presence block on a grāmatr MCP
     tool (``mcp__gramatr__*``); on ``delegate_task`` (#7677 Unit 3), a
     ``{"action": "modify", "args": {...}}`` forwarding the calling turn's
     cached routed context (Quality Gate criteria included) to the delegated
-    child; and the cross-project write guard's ``{"action": "approve",
-    ...}`` on a ``write_file``/``patch`` whose target belongs to a
-    different grāmatr project than this session's own (#7677 Unit 7).
-    ``None`` for every other tool / when nothing fires. Never raises — a
+    child; on ``mcp__gramatr__save`` (#7733), a
+    ``{"action": "modify", "args": {...}}`` injecting ``client_session_id``/
+    ``session_id`` when the model omitted them; and the cross-project write
+    guard's ``{"action": "approve", ...}`` on a ``write_file``/``patch``
+    whose target belongs to a different grāmatr project than this
+    session's own (#7677 Unit 7). ``None`` for every other tool / when
+    nothing fires. Never raises — a
     gate bug must not block every tool (this hook fails closed on a
     raise/timeout in Hermes, `plugins_dispatch.py:
     _HOOK_TIMEOUT_FAIL_CLOSED_HOOKS`; each sub-gate already no-ops on any
@@ -359,6 +370,17 @@ def _make_pre_tool_call_handler(lifecycle: HermesLifecycle) -> HookHandler:
                 )
             except Exception:  # noqa: BLE001 — fail open
                 logger.exception("gramatr delegate_task QG forwarding failed", extra={"hook": "pre_tool_call"})
+                return None
+
+        if tool_name == _SAVE_TOOL_NAME:
+            try:
+                session_id = _session_id(kwargs) or kwargs.get("task_id")
+                return lifecycle.save_client_session_id_modify(
+                    session_id if isinstance(session_id, str) and session_id else None,
+                    tool_args,
+                )
+            except Exception:  # noqa: BLE001 — fail open
+                logger.exception("gramatr save client_session_id injection failed", extra={"hook": "pre_tool_call"})
                 return None
 
         try:
