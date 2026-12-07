@@ -367,6 +367,7 @@ def _make_pre_tool_call_handler(lifecycle: HermesLifecycle) -> HookHandler:
                 return lifecycle.delegate_task_modify(
                     session_id if isinstance(session_id, str) and session_id else None,
                     tool_args,
+                    _turn_id(kwargs),
                 )
             except Exception:  # noqa: BLE001 — fail open
                 logger.exception("gramatr delegate_task QG forwarding failed", extra={"hook": "pre_tool_call"})
@@ -378,6 +379,7 @@ def _make_pre_tool_call_handler(lifecycle: HermesLifecycle) -> HookHandler:
                 return lifecycle.save_client_session_id_modify(
                     session_id if isinstance(session_id, str) and session_id else None,
                     tool_args,
+                    _turn_id(kwargs),
                 )
             except Exception:  # noqa: BLE001 — fail open
                 logger.exception("gramatr save client_session_id injection failed", extra={"hook": "pre_tool_call"})

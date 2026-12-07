@@ -504,7 +504,9 @@ class HermesLifecycle:
             return {}
         return {"context": parent_state.last_route_context}
 
-    def delegate_task_modify(self, session_id: str | None, args: object) -> dict[str, Any] | None:
+    def delegate_task_modify(
+        self, session_id: str | None, args: object, turn_id: str | None = None
+    ) -> dict[str, Any] | None:
         """``pre_tool_call`` ``modify`` for the ``delegate_task`` tool (#7677
         Unit 3): appends the CALLING (parent) turn's last cached routed
         context — which is what the Quality Gate criteria that turn received
@@ -522,13 +524,18 @@ class HermesLifecycle:
         guess this plugin will not make silently; forwarding the whole cached
         context is a strict superset, never a loss.
 
+        ``turn_id`` (#7740): resolved via ``_resolve`` rather than ``_get`` so
+        a call arriving right after a mid-turn compression rotation, before
+        the next ``post_llm_call``/``post_tool_call`` adopts the rotated
+        state, still finds it instead of silently returning ``None``.
+
         Returns ``None`` (a no-op ``modify``, never ``action: approve`` /
         ``block``) when there's no session, no cached context, or ``args``
         isn't a dict — a missing/malformed call is observed, never guessed at.
         """
         if not session_id or not isinstance(args, dict):
             return None
-        state = self._get(session_id)
+        state = self._resolve(session_id, turn_id)
         if state is None or not state.last_route_context:
             return None
         forwarded = state.last_route_context
@@ -550,7 +557,9 @@ class HermesLifecycle:
             combined = prefix + forwarded[:budget]
         return {"action": "modify", "args": {"context": combined}}
 
-    def save_client_session_id_modify(self, session_id: str | None, args: object) -> dict[str, Any] | None:
+    def save_client_session_id_modify(
+        self, session_id: str | None, args: object, turn_id: str | None = None
+    ) -> dict[str, Any] | None:
         """``pre_tool_call`` ``modify`` for ``mcp__gramatr__save`` (#7733):
         injects this session's own ``client_session_id`` and
         ``gramatr_session_id`` (as the tool's ``session_id`` argument) when
@@ -576,6 +585,11 @@ class HermesLifecycle:
         the one being fixed. Do not extend this to ``restore`` without
         redesigning that fallback server-side first (tracked at #7734).
 
+        ``turn_id`` (#7740): resolved via ``_resolve`` rather than ``_get``,
+        same rationale as ``delegate_task_modify`` — an explicit ``save`` is
+        most likely in exactly the long sessions where a mid-turn
+        compression rotation may have just happened.
+
         Returns ``None`` (a no-op ``modify``) when there's no session, no
         tracked state, or ``args`` isn't a dict — a missing/malformed call
         is observed, never guessed at. Never overrides a value the model
@@ -583,7 +597,7 @@ class HermesLifecycle:
         """
         if not session_id or not isinstance(args, dict):
             return None
-        state = self._get(session_id)
+        state = self._resolve(session_id, turn_id)
         if state is None:
             return None
         modified: dict[str, Any] = {}
