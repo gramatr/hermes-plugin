@@ -1,7 +1,7 @@
 name: gramatr
 # Stamped with the release version when .github/workflows/release.yml mirrors
 # this directory to github.com/gramatr/hermes-plugin.
-version: 0.45.14
+version: 0.45.15
 description: >-
   grāmatr lifecycle plugin for Hermes Agent (Nous Research) — session start,
   per-turn routing context, turn closeout, session end, the git gate and the
